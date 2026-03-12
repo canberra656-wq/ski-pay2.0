@@ -1,0 +1,93 @@
+version: "3.9"
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: skipay_mongo
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - skipay_net
+
+  backend:
+    build:
+      context: ./backend
+    container_name: skipay_backend
+    restart: unless-stopped
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+      DB_NAME: skipay
+      JWT_SECRET: change-this-secret-in-production
+      CORS_ORIGINS: "*"
+    depends_on:
+      - mongo
+    ports:
+      - "8001:8001"
+    networks:
+      - skipay_net
+    # Wait for mongo, then seed test accounts, then start server
+    command: >
+      sh -c "
+        echo 'Waiting for MongoDB...' &&
+        sleep 3 &&
+        python -c \"
+import asyncio, os, bcrypt, uuid
+from datetime import datetime, timezone
+from motor.motor_asyncio import AsyncIOMotorClient
+
+async def seed():
+    client = AsyncIOMotorClient(os.environ['MONGO_URL'])
+    db = client[os.environ['DB_NAME']]
+    
+    def hp(p): return bcrypt.hashpw(p.encode(), bcrypt.gensalt()).decode()
+    now = datetime.now(timezone.utc).isoformat()
+    
+    for email in ['admin@skipay.com','trader@skipay.com','user@skipay.com']:
+        await db.users.delete_many({'email': email})
+    
+    admin_id = str(uuid.uuid4())
+    trader_user_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    trader_id = str(uuid.uuid4())
+    
+    await db.users.insert_many([
+        {'id': admin_id, 'email': 'admin@skipay.com', 'password_hash': hp('admin123'), 'role': 'admin', 'is_blocked': False, 'is_approved': True, 'created_at': now},
+        {'id': trader_user_id, 'email': 'trader@skipay.com', 'password_hash': hp('trader123'), 'role': 'trader', 'is_blocked': False, 'is_approved': True, 'created_at': now},
+        {'id': user_id, 'email': 'user@skipay.com', 'password_hash': hp('user123'), 'role': 'user', 'is_blocked': False, 'is_approved': True, 'created_at': now},
+    ])
+    await db.traders.delete_many({'user_id': trader_user_id})
+    await db.traders.insert_one({'id': trader_id, 'user_id': trader_user_id, 'name': 'Test Trader', 'nickname': 'trader1', 'usdt_address': 'TTestAddress123', 'phone': '+380000000000', 'usdt_balance': 5000.0, 'is_blocked': False, 'is_working': True, 'created_at': now})
+    await db.cards.delete_many({'trader_id': trader_id})
+    await db.cards.insert_one({'id': str(uuid.uuid4()), 'trader_id': trader_id, 'card_number': '4111111111111111', 'bank_name': 'PrivatBank', 'holder_name': 'Test Trader', 'limit': 100000.0, 'current_usage': 0.0, 'status': 'active', 'currency': 'UAH', 'card_name': 'Основная карта', 'created_at': now})
+    await db.settings.update_one({}, {'\$set': {'commission_rate': 9.0, 'usd_to_uah_rate': 41.5, 'deposit_wallet_address': 'TB4K5h9QwFGSYR2LLJS9ejmt9EjHWurvi1'}}, upsert=True)
+    print('Test accounts seeded!')
+    client.close()
+
+asyncio.run(seed())
+\" &&
+        uvicorn server:app --host 0.0.0.0 --port 8001
+      "
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # API calls go through nginx proxy → /api/ → backend:8001
+        # so we leave REACT_APP_BACKEND_URL empty (same origin)
+        REACT_APP_BACKEND_URL: ""
+    container_name: skipay_frontend
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - skipay_net
+
+volumes:
+  mongo_data:
+
+networks:
+  skipay_net:
+    driver: bridge
